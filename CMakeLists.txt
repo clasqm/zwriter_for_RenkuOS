@@ -17,7 +17,7 @@ endif()
 # Single version source of truth (same scheme as zedit). Bump ONLY here.
 # Semver MAJOR.MINOR.PATCH; GitHub Release tags vX.Y.Z; CPack artifact
 # names include PROJECT_VERSION (see cmake/Packaging.cmake).
-project(zwriter VERSION 1.31.2 LANGUAGES CXX)
+project(zwriter VERSION 1.32.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -115,6 +115,20 @@ target_include_directories(zwriter_odf PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(zwriter_odf PUBLIC Qt6::Core PRIVATE miniz)
 link_libraries(zwriter_odf)
 
+# Equations: LaTeX math laid out and painted in process by the vendored
+# MicroTeX (third_party/microtex/README.md lists what was changed in it).
+file(GLOB_RECURSE _microtex_sources CONFIGURE_DEPENDS
+  "${CMAKE_CURRENT_SOURCE_DIR}/third_party/microtex/src/*.cpp")
+add_library(microtex STATIC ${_microtex_sources})
+target_compile_definitions(microtex PUBLIC BUILD_QT)
+target_include_directories(microtex SYSTEM PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/third_party/microtex/src)
+target_link_libraries(microtex PUBLIC Qt6::Gui)
+set_property(TARGET microtex PROPERTY COMPILE_OPTIONS "")
+set_target_properties(microtex PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+add_library(zwriter_equation STATIC src/Equation.cpp src/Equation.hpp src/microtex.qrc)
+target_include_directories(zwriter_equation PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(zwriter_equation PUBLIC Qt6::Gui PRIVATE microtex)
+
 add_executable(zwriter
   src/main.cpp
   src/MainWindow.cpp
@@ -144,6 +158,12 @@ add_executable(zwriter
   src/PageSettingsDialog.hpp
   src/Symbols.cpp
   src/Symbols.hpp
+  src/EquationDialog.cpp
+  src/EquationDialog.hpp
+  src/EquationMarkdown.cpp
+  src/EquationMarkdown.hpp
+  src/EquationObjects.cpp
+  src/EquationObjects.hpp
   src/SymbolDialog.cpp
   src/SymbolDialog.hpp
   src/Images.hpp
@@ -222,7 +242,7 @@ add_executable(zwriter
   src/fonts.qrc
 )
 
-target_link_libraries(zwriter PRIVATE Qt6::Widgets Qt6::PrintSupport Qt6::Network zwriter_update)
+target_link_libraries(zwriter PRIVATE Qt6::Widgets Qt6::PrintSupport Qt6::Network zwriter_update zwriter_equation)
 target_include_directories(zwriter PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/src
   ${ZWRITER_GENERATED_DIR}
@@ -369,6 +389,68 @@ if(ZWRITER_BUILD_TESTS)
   add_test(NAME odt_roundtrip COMMAND odt_roundtrip_test)
   set_tests_properties(odt_roundtrip PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
+  # Equations: LaTeX to image, errors, live typing, nothing carried over.
+  add_executable(equation_test tests/equation_test.cpp)
+  target_link_libraries(equation_test PRIVATE zwriter_equation)
+  add_test(NAME equation COMMAND equation_test)
+  set_tests_properties(equation PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+  # Insert > Equation: templates, slots, completion, messages, insertion.
+  find_package(Qt6 REQUIRED COMPONENTS Widgets Test)
+  add_executable(equation_dialog_test
+    tests/equation_dialog_test.cpp
+    src/EquationDialog.cpp
+    src/EquationDialog.hpp
+    src/EquationObjects.cpp
+    src/EquationObjects.hpp
+    src/Images.cpp
+    src/Images.hpp
+    src/Theme.cpp
+    src/Theme.hpp
+  )
+  target_include_directories(equation_dialog_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(equation_dialog_test PRIVATE Qt6::Widgets Qt6::Test zwriter_equation)
+  add_test(NAME equation_dialog COMMAND equation_dialog_test)
+  set_tests_properties(equation_dialog PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+  # Equations in files: LaTeX and size through ODT, RTF and LibreOffice.
+  add_executable(equation_odt_test
+    tests/equation_odt_test.cpp
+    src/EquationObjects.cpp
+    src/EquationObjects.hpp
+    src/DocumentIo.cpp
+    src/Annotations.cpp
+    src/Images.cpp
+    src/ParagraphStyles.cpp
+    src/Scripts.cpp
+    src/StyleFonts.cpp
+    src/Alignment.cpp
+  )
+  target_include_directories(equation_odt_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(equation_odt_test PRIVATE Qt6::Gui zwriter_equation)
+  add_test(NAME equation_odt COMMAND equation_odt_test)
+  set_tests_properties(equation_odt PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
+  # Equations to and from Markdown: $$...$$.
+  add_executable(equation_markdown_test
+    tests/equation_markdown_test.cpp
+    src/EquationMarkdown.cpp
+    src/MarkdownSyntax.cpp
+    src/EquationObjects.cpp
+    src/EquationObjects.hpp
+    src/DocumentIo.cpp
+    src/Annotations.cpp
+    src/Images.cpp
+    src/ParagraphStyles.cpp
+    src/Scripts.cpp
+    src/StyleFonts.cpp
+    src/Alignment.cpp
+  )
+  target_include_directories(equation_markdown_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(equation_markdown_test PRIVATE Qt6::Gui zwriter_equation)
+  add_test(NAME equation_markdown COMMAND equation_markdown_test)
+  set_tests_properties(equation_markdown PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+
   # Images in documents: ODT pictures round trip, LibreOffice-shaped frames.
   add_executable(images_test
     tests/images_test.cpp
@@ -451,9 +533,13 @@ if(ZWRITER_BUILD_TESTS)
     src/StyleFonts.cpp
     src/Alignment.cpp
     src/PrintLayout.cpp
+    src/EquationObjects.cpp
+    src/EquationObjects.hpp
+    src/EquationMarkdown.cpp
+    src/MarkdownSyntax.cpp
   )
   target_include_directories(book_export_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-  target_link_libraries(book_export_test PRIVATE Qt6::Widgets Qt6::PrintSupport)
+  target_link_libraries(book_export_test PRIVATE Qt6::Widgets Qt6::PrintSupport zwriter_equation)
   add_test(NAME book_export COMMAND book_export_test)
   set_tests_properties(book_export PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
@@ -473,9 +559,13 @@ if(ZWRITER_BUILD_TESTS)
     src/StyleFonts.cpp
     src/Alignment.cpp
     src/PrintLayout.cpp
+    src/EquationMarkdown.cpp
+    src/EquationObjects.cpp
+    src/EquationObjects.hpp
+    src/MarkdownSyntax.cpp
   )
   target_include_directories(table_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-  target_link_libraries(table_test PRIVATE Qt6::Widgets Qt6::PrintSupport)
+  target_link_libraries(table_test PRIVATE Qt6::Widgets Qt6::PrintSupport zwriter_equation)
   add_test(NAME table COMMAND table_test)
   set_tests_properties(table PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
@@ -493,9 +583,13 @@ if(ZWRITER_BUILD_TESTS)
     src/StyleFonts.cpp
     src/Alignment.cpp
     src/PrintLayout.cpp
+    src/EquationMarkdown.cpp
+    src/EquationObjects.cpp
+    src/EquationObjects.hpp
+    src/MarkdownSyntax.cpp
   )
   target_include_directories(script_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-  target_link_libraries(script_test PRIVATE Qt6::Widgets Qt6::PrintSupport)
+  target_link_libraries(script_test PRIVATE Qt6::Widgets Qt6::PrintSupport zwriter_equation)
   add_test(NAME script COMMAND script_test)
   set_tests_properties(script PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
@@ -521,10 +615,13 @@ if(ZWRITER_BUILD_TESTS)
     src/Theme.cpp
     src/WritingHighlighter.cpp
     src/Alignment.cpp
+    src/EquationMarkdown.cpp
+    src/EquationObjects.cpp
+    src/EquationObjects.hpp
   )
   target_include_directories(nested_scripts_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests ${ZWRITER_GENERATED_DIR})
   target_compile_definitions(nested_scripts_test PRIVATE ZW_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
-  target_link_libraries(nested_scripts_test PRIVATE Qt6::Widgets Qt6::PrintSupport)
+  target_link_libraries(nested_scripts_test PRIVATE Qt6::Widgets Qt6::PrintSupport zwriter_equation)
   add_test(NAME nested_scripts COMMAND nested_scripts_test)
   set_tests_properties(nested_scripts PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_STYLE_OVERRIDE=Fusion" TIMEOUT 600)
 
@@ -684,10 +781,14 @@ if(ZWRITER_BUILD_TESTS)
     src/StyleFonts.cpp
     src/Alignment.cpp
     src/PrintLayout.cpp
+    src/EquationMarkdown.cpp
+    src/EquationObjects.cpp
+    src/EquationObjects.hpp
+    src/MarkdownSyntax.cpp
   )
   target_include_directories(annotations_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${ZWRITER_GENERATED_DIR})
   target_compile_definitions(annotations_test PRIVATE ZW_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
-  target_link_libraries(annotations_test PRIVATE Qt6::Widgets Qt6::PrintSupport)
+  target_link_libraries(annotations_test PRIVATE Qt6::Widgets Qt6::PrintSupport zwriter_equation)
   add_test(NAME annotations COMMAND annotations_test)
   set_tests_properties(annotations PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 
@@ -739,11 +840,15 @@ if(ZWRITER_BUILD_TESTS)
     src/Alignment.cpp
     src/PrintLayout.cpp
     src/Theme.cpp
+    src/EquationMarkdown.cpp
+    src/EquationObjects.cpp
+    src/EquationObjects.hpp
+    src/MarkdownSyntax.cpp
   )
   target_include_directories(comments_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${ZWRITER_GENERATED_DIR})
   target_compile_definitions(comments_test PRIVATE ZW_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
   find_package(Qt6 REQUIRED COMPONENTS Test)
-  target_link_libraries(comments_test PRIVATE Qt6::Widgets Qt6::PrintSupport Qt6::Test)
+  target_link_libraries(comments_test PRIVATE Qt6::Widgets Qt6::PrintSupport Qt6::Test zwriter_equation)
   add_test(NAME comments COMMAND comments_test)
   set_tests_properties(comments PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 

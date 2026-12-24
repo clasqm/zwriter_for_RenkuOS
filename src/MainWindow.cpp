@@ -102,6 +102,8 @@
 #include <QScrollBar>
 #include <QSettings>
 #include "HelpDialog.hpp"
+#include "EquationDialog.hpp"
+#include "EquationObjects.hpp"
 #include "SymbolDialog.hpp"
 #include "Symbols.hpp"
 #include <QSignalBlocker>
@@ -427,6 +429,15 @@ MainWindow::MainWindow(QWidget *parent)
     m_highlighter->setMisspelledFunction([this](const QString &word) {
         return m_spellChecker && m_spellChecker->isEnabled() && m_spellChecker->isAvailable()
             && !m_spellChecker->isCorrect(word);
+    });
+    m_editor->setDoubleClickHandler([this](const QPoint &docPos) {
+        const int pos = m_markdownMode ? -1 : imagePositionAt(docPos);
+        if (pos < 0 || Equations::latexOf(Images::formatAt(m_editor->document(), pos)).isEmpty()) {
+            return false;
+        }
+        // After this mouse event: the window runs its own event loop.
+        QTimer::singleShot(0, this, [this, pos] { editEquation(pos); });
+        return true;
     });
     m_editor->setPlainImageHandler([this](const QByteArray &data) { return insertMarkdownPicture(data); });
     connect(m_editor, &PageTextEdit::imageNote, this,
@@ -1301,6 +1312,12 @@ void MainWindow::buildInsertMenu()
     m_symbolAction->setToolTip(QStringLiteral("Insert a Greek letter or EE symbol (Ctrl+Shift+Y)"));
     connect(m_symbolAction, &QAction::triggered, this, &MainWindow::showSymbolDialog);
     addAction(m_symbolAction);
+    m_equationAction = m_insertMenu->addAction(QStringLiteral("&Equation…"));
+    m_equationAction->setObjectName(QStringLiteral("insertEquation"));
+    m_equationAction->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_J));
+    m_equationAction->setToolTip(QStringLiteral("Write a math equation in LaTeX, with a live preview (Ctrl+Shift+J)"));
+    connect(m_equationAction, &QAction::triggered, this, &MainWindow::showEquationDialog);
+    addAction(m_equationAction);
     // The on/off switch lives in View (built next); created here so the key filter has it.
     m_symbolAutocompleteAction = new QAction(QStringLiteral("Symbol &Autocomplete (\\alpha → α)"), this);
     m_symbolAutocompleteAction->setObjectName(QStringLiteral("symbolAutocomplete"));
@@ -2382,6 +2399,11 @@ void MainWindow::applyTheme()
     }
     if (m_editor) {
         m_editor->setDarkPage(c.id != QLatin1String("paper")); // shade of Code Blocks
+        if (!m_equationPainter) {
+            m_equationPainter = EquationPainter::install(m_editor->document());
+        }
+        m_equationPainter->setColor(c.pageFg);
+        m_editor->viewport()->update();
     }
     updateColumnCap();
 
@@ -2648,6 +2670,11 @@ void MainWindow::showEditorContextMenu(const QPoint &pos)
         connect(props, &QAction::triggered, this, [this, imagePos]() { showImageProperties(imagePos); });
         QAction *first = menu->actions().isEmpty() ? nullptr : menu->actions().constFirst();
         menu->insertAction(first, props);
+        if (!Equations::latexOf(Images::formatAt(m_editor->document(), imagePos)).isEmpty()) {
+            QAction *edit = new QAction(QStringLiteral("Edit Equation…"), menu);
+            connect(edit, &QAction::triggered, this, [this, imagePos]() { editEquation(imagePos); });
+            menu->insertAction(props, edit);
+        }
         QAction *caption = new QAction(QStringLiteral("Add Caption"), menu);
         connect(caption, &QAction::triggered, this, [this, imagePos]() { addCaption(imagePos); });
         menu->insertAction(first, caption);
@@ -2749,6 +2776,72 @@ void MainWindow::showEditorContextMenu(const QPoint &pos)
 
     menu->exec(m_editor->viewport()->mapToGlobal(pos));
     delete menu;
+}
+
+void MainWindow::showEquationDialog()
+{
+    if (!m_editor) {
+        return;
+    }
+    const QTextCursor selection = m_editor->textCursor();
+    if (!m_markdownMode && selection.selectionEnd() - selection.selectionStart() == 1
+        && !Equations::latexOf(Images::formatAt(m_editor->document(), selection.selectionStart())).isEmpty()) {
+        editEquation(selection.selectionStart());
+        return;
+    }
+    EquationDialog dlg(Theme::colors(m_themeId), this);
+    dlg.setSizeVisible(!m_markdownMode);
+    qreal pt = m_editor->textCursor().charFormat().fontPointSize();
+    if (pt <= 0) {
+        pt = m_editor->document()->defaultFont().pointSizeF();
+    }
+    dlg.setPointSize(pt > 0 ? pt : qreal(kDefaultBodyPointSize));
+    if (dlg.exec() == QDialog::Accepted) {
+        insertEquation(dlg.latex(), dlg.pointSize());
+    }
+}
+
+void MainWindow::editEquation(int position)
+{
+    QTextDocument *doc = m_editor->document();
+    const QTextCharFormat f = Images::formatAt(doc, position);
+    const QString latex = Equations::latexOf(f);
+    if (latex.isEmpty()) {
+        return;
+    }
+    const qreal pt = f.doubleProperty(Equations::PointSizeProperty);
+    EquationDialog dlg(Theme::colors(m_themeId), this);
+    dlg.setEditing();
+    dlg.setPointSize(pt);
+    dlg.setLatex(latex);
+    if (dlg.exec() != QDialog::Accepted || (dlg.latex() == latex && qFuzzyCompare(dlg.pointSize(), pt))) {
+        return;
+    }
+    if (!Equations::replaceAt(doc, position, dlg.latex(), dlg.pointSize())) {
+        statusBar()->showMessage(QStringLiteral("The equation could not be changed."), 5000);
+        return;
+    }
+    QTextCursor c(doc);
+    c.setPosition(position + 1);
+    m_editor->setTextCursor(c);
+    m_editor->setFocus();
+}
+
+bool MainWindow::insertEquation(const QString &latex, qreal pointSize)
+{
+    if (!m_editor) {
+        return false;
+    }
+    QTextCursor c = m_editor->textCursor();
+    if (m_markdownMode) {
+        Equations::insertMarkdown(c, latex);
+    } else if (!Equations::insertDisplay(c, latex, pointSize)) {
+        statusBar()->showMessage(QStringLiteral("The equation could not be inserted."), 5000);
+        return false;
+    }
+    m_editor->setTextCursor(c);
+    m_editor->setFocus();
+    return true;
 }
 
 void MainWindow::insertImageFromFile()

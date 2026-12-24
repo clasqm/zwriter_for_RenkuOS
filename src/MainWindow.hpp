@@ -190,6 +190,13 @@ public:
     QMenu *insertMenu() const { return m_insertMenu; }
     class SymbolDialog *symbolDialog() const;
     void showSymbolDialog();
+    QAction *equationAction() const { return m_equationAction; }
+    // Insert > Equation…: the editor window, then insertEquation().
+    void showEquationDialog();
+    bool insertEquation(const QString &latex, qreal pointSize);
+    // The same window for the equation at a document position (double click,
+    // Edit Equation… in its context menu, Insert > Equation… with it selected).
+    void editEquation(int position);
     // Help → zwriter Help (F1); public for tests.
     QAction *helpGuideAction() const { return m_helpGuideAction; }
     class HelpDialog *helpDialog() const;
@@ -208,7 +215,11 @@ public:
     QComboBox *zoomCombo() const { return m_zoomCombo; }
     int viewZoomPercent() const { return m_viewZoomPercent; }
     void setViewZoomPercent(int percent);
-    bool saveToPathForTest(const QString &path) { return saveToPath(path, DocumentIo::Format::Odt); }
+    bool saveToPathForTest(const QString &path) // the format by the extension, else ODT
+    {
+        const DocumentIo::Format f = DocumentIo::formatFromPath(path);
+        return saveToPath(path, f == DocumentIo::Format::Unknown ? DocumentIo::Format::Odt : f);
+    }
     // File → Export as PDF without the dialog (also used by tests).
     bool exportPdfTo(const QString &path);
     // Whole book (1.10.0), without the dialogs (also used by tests). Print
@@ -540,6 +551,8 @@ private:
     QAction *m_symbolAutocompleteAction = nullptr;
     QAction *m_mathReplaceAction = nullptr;
     QPointer<class SymbolDialog> m_symbolDialog;
+    QAction *m_equationAction = nullptr;
+    QPointer<class EquationPainter> m_equationPainter; // owned by the document's layout
     class Ruler *m_ruler = nullptr;
     QPointer<class ParagraphDialog> m_paragraphDialog;
     void applyNamedStyle(const QString &name);

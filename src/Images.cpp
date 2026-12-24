@@ -1,5 +1,7 @@
 #include "Images.hpp"
 
+#include "PrintLayout.hpp"
+
 #include <QBuffer>
 #include <QDir>
 #include <QFile>
@@ -23,6 +25,9 @@ namespace Images {
 
 namespace {
 constexpr const char *kSeqProperty = "zwriter_imageSeq";
+// PNG text fields of an equation.
+constexpr const char *kLatexKey = "zwriter-latex"; // percent-encoded UTF-8
+constexpr const char *kLayoutKey = "zwriter-equation"; // "pointSize width height", in pt
 }
 
 bool isDecodable(const QByteArray &data)
@@ -78,6 +83,103 @@ QList<QTextImageFormat> imageFormats(const QTextDocument *doc)
 bool hasImages(const QTextDocument *doc)
 {
     return !imageFormats(doc).isEmpty();
+}
+
+void setEquationSource(QImage *image, const EquationSource &source)
+{
+    // Encoded: Qt collapses line breaks and spaces in PNG text.
+    image->setText(QString::fromLatin1(kLatexKey), QString::fromLatin1(QUrl::toPercentEncoding(source.latex)));
+    image->setText(QString::fromLatin1(kLayoutKey), QStringLiteral("%1 %2 %3")
+                                                       .arg(source.pointSize)
+                                                       .arg(source.sizePt.width(), 0, 'f', 4)
+                                                       .arg(source.sizePt.height(), 0, 'f', 4));
+}
+
+EquationSource equationSource(const QTextDocument *doc, const QString &name)
+{
+    EquationSource out;
+    if (!doc || name.isEmpty()) {
+        return out;
+    }
+    const QVariant v = doc->resource(QTextDocument::ImageResource, QUrl(name));
+    QString layout;
+    QString latex;
+    if (v.typeId() == QMetaType::QImage) {
+        const QImage img = v.value<QImage>();
+        layout = img.text(QString::fromLatin1(kLayoutKey));
+        latex = img.text(QString::fromLatin1(kLatexKey));
+    } else {
+        QByteArray bytes = v.toByteArray();
+        if (!bytes.startsWith("\x89PNG")) {
+            return out;
+        }
+        QBuffer buf(&bytes);
+        buf.open(QIODevice::ReadOnly);
+        QImageReader reader(&buf); // reads the header, not the pixels
+        layout = reader.text(QString::fromLatin1(kLayoutKey));
+        latex = reader.text(QString::fromLatin1(kLatexKey));
+    }
+    // From a file, so anything can be in there.
+    const QStringList n = layout.split(QLatin1Char(' '));
+    const qreal pt = n.value(0).toDouble();
+    const QSizeF size(n.value(1).toDouble(), n.value(2).toDouble());
+    const auto sane = [](qreal x) { return x >= 1.0 && x <= 10000.0; };
+    if (latex.isEmpty() || !sane(pt) || !sane(size.width()) || !sane(size.height())) {
+        return out;
+    }
+    out.latex = QUrl::fromPercentEncoding(latex.toLatin1());
+    out.pointSize = pt;
+    out.sizePt = size;
+    return out;
+}
+
+void adoptEquations(QTextDocument *doc, int from, int to, bool fromFile)
+{
+    QList<QPair<int, QTextImageFormat>> found;
+    QHash<QString, EquationSource> sources; // each picture is looked at once
+    for (QTextBlock b = doc->findBlock(from); b.isValid() && (to < 0 || b.position() < to); b = b.next()) {
+        for (auto it = b.begin(); !it.atEnd(); ++it) {
+            const QTextFragment frag = it.fragment();
+            const QTextImageFormat f = frag.charFormat().toImageFormat();
+            if (!f.isImageFormat() || f.hasProperty(LatexProperty)) {
+                continue;
+            }
+            if (!sources.contains(f.name())) {
+                sources.insert(f.name(), equationSource(doc, f.name()));
+            }
+            for (int p = frag.position(); p < frag.position() + frag.length(); ++p) {
+                if (p >= from && (to < 0 || p < to) && !sources.value(f.name()).latex.isEmpty()) {
+                    found.append({p, f});
+                }
+            }
+        }
+    }
+    const qreal dpi = PrintLayout::layoutDpi();
+    QTextCursor c(doc);
+    for (const auto &[pos, f] : std::as_const(found)) {
+        const EquationSource s = sources.value(f.name());
+        const QSizeF exact = s.sizePt * dpi / 72.0;
+        qreal w = f.width() > 0 ? f.width() : exact.width();
+        qreal h = f.height() > 0 ? f.height() : exact.height();
+        if (fromFile && f.width() > 0) {
+            w *= dpi / 96.0;
+            h *= dpi / 96.0;
+        }
+        if (qAbs(w - exact.width()) <= 1.0 && qAbs(h - exact.height()) <= 1.0) {
+            w = exact.width();
+            h = exact.height();
+        } else if (qAbs(h - w * exact.height() / exact.width()) <= 1.0) {
+            h = w * exact.height() / exact.width(); // resized in proportion
+        }
+        QTextImageFormat add;
+        add.setWidth(w);
+        add.setHeight(h);
+        add.setProperty(LatexProperty, s.latex);
+        add.setProperty(PointSizeProperty, s.pointSize);
+        c.setPosition(pos);
+        c.setPosition(pos + 1, QTextCursor::KeepAnchor);
+        c.mergeCharFormat(add);
+    }
 }
 
 bool formatKeepsImages(DocumentIo::Format format)
@@ -287,6 +389,12 @@ void applyImage(QTextCursor &selection, const QString &name, qreal width, qreal 
         return;
     }
     const int at = qMin(selection.position(), selection.anchor());
+    // zwriter's own properties (an equation's LaTeX) stay with the picture.
+    QTextCharFormat own;
+    const QMap<int, QVariant> before = selection.charFormat().properties();
+    for (auto it = before.lowerBound(QTextFormat::UserProperty); it != before.cend(); ++it) {
+        own.setProperty(it.key(), it.value());
+    }
     selection.beginEditBlock();
     selection.removeSelectedText();
     if (wrap == Wrap::Inline) {
@@ -305,9 +413,12 @@ void applyImage(QTextCursor &selection, const QString &name, qreal width, qreal 
                                  .arg(qRound(height))
                                  .arg(wrap == Wrap::Left ? QStringLiteral("left") : QStringLiteral("right")));
     }
-    selection.endEditBlock();
     selection.setPosition(at);
     selection.setPosition(at + 1, QTextCursor::KeepAnchor);
+    if (own.propertyCount() > 0) {
+        selection.mergeCharFormat(own);
+    }
+    selection.endEditBlock();
 }
 
 QSize naturalSize(const QTextDocument *doc, const QString &name)
@@ -418,6 +529,31 @@ QStringList unreferencedMarkdownAssets(const QString &markdownPath, const QStrin
     return out;
 }
 
+QString markdownEquation(const QString &latex)
+{
+    return latex.contains(QLatin1Char('\n')) ? QStringLiteral("$$\n%1\n$$").arg(latex) : QStringLiteral("$$%1$$").arg(latex);
+}
+
+// The Markdown for the equation at `position` of `doc`, or nothing if its LaTeX
+// can't be told from the $ around it.
+static QString equationInMarkdown(const QTextDocument *doc, int position, const QString &source)
+{
+    QStringList lines = source.split(QLatin1Char('\n'));
+    lines.removeIf([](const QString &l) { return l.trimmed().isEmpty(); }); // a blank line would end it
+    const QString latex = lines.join(QLatin1Char('\n'));
+    if (latex.isEmpty() || latex.contains(QLatin1String("$$"))) {
+        return QString();
+    }
+    const QTextBlock b = doc->findBlock(position);
+    if (b.text().trimmed().size() > 1) {
+        static const QRegularExpression dollar(QStringLiteral(R"((?<!\\)\$)"));
+        return latex.contains(dollar) ? QStringLiteral("$$%1$$").arg(latex) : QStringLiteral("$%1$").arg(latex.trimmed());
+    }
+    const auto text = [](const QTextBlock &n) { return n.isValid() && !n.text().trimmed().isEmpty(); };
+    return (text(b.previous()) ? QStringLiteral("\n") : QString()) + markdownEquation(latex)
+           + (text(b.next()) ? QStringLiteral("\n") : QString());
+}
+
 QTextDocument *withPicturesAsMarkdownLinks(const QTextDocument *doc, const QString &markdownPath,
                                            QString *message)
 {
@@ -441,6 +577,11 @@ QTextDocument *withPicturesAsMarkdownLinks(const QTextDocument *doc, const QStri
     QList<QPair<int, QString>> links;
     // Copy in document order so image-001 is the first picture.
     for (auto it = pictures.crbegin(); it != pictures.crend(); ++it) {
+        const QString math = equationInMarkdown(copy, it->first, equationSource(doc, it->second).latex);
+        if (!math.isEmpty()) {
+            links.prepend({it->first, math});
+            continue;
+        }
         const QVariant v = doc->resource(QTextDocument::ImageResource, QUrl(it->second));
         QByteArray bytes = v.toByteArray();
         if (v.typeId() == QMetaType::QImage) {
